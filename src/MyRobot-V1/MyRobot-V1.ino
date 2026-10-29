@@ -16,34 +16,50 @@ int in3 = 5;
 int in4 = 4;
 
 // PWM speed: 0 - 255
-int motorSpeed = 255;
+int motorSpeed = 200;
+
+// Motor trim: scales each motor's speed (0.0 - 1.0)
+// Lower rightTrim to make the left motor relatively faster
+const float leftTrim  = 1.0;
+const float rightTrim = 1.0;
 
 // =========================
 // Ultrasonic sensor (HC-SR04)
 // Follow Me ('m'): sensor faces FORWARD
 // Wall following ('f'): sensor faces the RIGHT side
 // =========================
-const int trigPin = 10;
-const int echoPin = 11;
-const float maxDistance = 100; // (cm) anything farther counts as "no wall"
+// RIGHT sensor - used for wall following
+// changes:
+const int rightTrigPin = 10;
+const int rightEchoPin = 11;
+
+// FRONT sensor - used for detecting inside corners
+const int frontTrigPin = 12;
+const int frontEchoPin = 13;
+
+const float maxDistance = 100;  // cm
+
+// Wall-following settings
+// Stay about 15 cm away from RIGHT wall
+const float wallSetPoint = 15.0;
+const int baseSpeed = 190;
+
+// Corner detection values are set below for the fixed-wiring version.
 
 // =========================
 // PID wall following
 // =========================
 
-// PID gains (start with Kp only, then add Kd)
-const float Kp_side = 5;   // raise if it reacts too slowly
-const float Ki_side = 0;
-const float Kd_side = 0;   // add later (try 0.5 to 2) to stop weaving
+// Tuned PID gains from the fixed wiring version
+const float Kp = 3.0;
+const float Ki = 0.0;
+const float Kd = 0.8;
+const float maxCorrection = 35.0;
 
-// Variables to remember prev errors
-float integral_side = 0;
-float prevError_side = 0;
+float integral = 0.0;
+float previousError = 0.0;
+unsigned long lastPIDTime = 0;
 
-const int set_point = 25;       // target distance from wall (cm)
-const int baseSpeed = 150;      // forward speed while wall following
-
-unsigned long lastTime = 0;
 bool followWall = false;        // toggled with 'f'
 
 // =========================
@@ -55,6 +71,42 @@ const int deadband = 2;         // within +/-2 cm counts as "there", stop
 const int minSpeed = 80;        // below this the motors usually stall
 bool followMe = false;          // toggled with 'm'
 
+// =====================================================
+// FIXED MOTOR WIRING ADDITIONS
+// =====================================================
+
+const int buttonPin = 2;
+
+bool running = false;
+
+int lastButtonReading = HIGH;
+int buttonState = HIGH;
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 30;
+
+// Inside corner detection
+const float frontCornerDistance = 30.0;
+
+// Right wall considered gone beyond this
+const float rightWallLostDistance = 35.0;
+
+// Reject sudden jumps in the right sensor
+float lastGoodRight = wallSetPoint;
+int jumpCount = 0;
+const float maxJump = 15.0;
+const int jumpConfirm = 3;
+
+// Outside corner filter
+int wallLostCount = 0;
+const int wallLostRequired = 3;
+
+// Motor limits
+const int minMotorSpeed = 140;
+const int maxMotorSpeed = 240;
+const int turnSpeed = 170;
+
+unsigned long cornerCooldownUntil = 0;
+
 void setup() {
     // put your setup code here, to run once:
     pinMode(enA, OUTPUT);
@@ -65,8 +117,15 @@ void setup() {
     pinMode(in3, OUTPUT);
     pinMode(in4, OUTPUT);
 
-    pinMode(trigPin, OUTPUT);
-    pinMode(echoPin, INPUT);
+
+    //changes
+    pinMode(rightTrigPin, OUTPUT);
+    pinMode(rightEchoPin, INPUT);
+
+    pinMode(frontTrigPin, OUTPUT);
+    pinMode(frontEchoPin, INPUT);
+
+    pinMode(buttonPin, INPUT_PULLUP); // Start/stop button on pin 2
 
     Serial.begin(115200); // set baud rate to same
 
@@ -93,26 +152,29 @@ void setMotors(int leftSpeed, int rightSpeed) {
     digitalWrite(in1, LOW);
     digitalWrite(in2, LOW);
   }
+  //analogWrite(enA, abs(leftSpeed));
 
-  analogWrite(enA, abs(leftSpeed));
+  analogWrite(enA, constrain(int(abs(leftSpeed) * leftTrim), 0, 255));
 
 
   // ----- Right motor -----
+  // Wiring fix: positive speed must also drive forward on the right motor.
+  // Keep the same polarity convention on both motors.
 
   if (rightSpeed > 0) {
-    digitalWrite(in3, LOW);
-    digitalWrite(in4, HIGH);
-  }
-  else if (rightSpeed < 0) {
     digitalWrite(in3, HIGH);
     digitalWrite(in4, LOW);
+  }
+  else if (rightSpeed < 0) {
+    digitalWrite(in3, LOW);
+    digitalWrite(in4, HIGH);
   }
   else {
     digitalWrite(in3, LOW);
     digitalWrite(in4, LOW);
   }
-
-  analogWrite(enB, abs(rightSpeed));
+  //analogWrite(enB, abs(rightSpeed));
+  analogWrite(enB, constrain(int(abs(rightSpeed) * rightTrim), 0, 255));
 }
 
 // =========================
@@ -120,38 +182,42 @@ void setMotors(int leftSpeed, int rightSpeed) {
 // =========================
 
 // Drive forwards
+// With the fixed wiring, positive speed means forward on both motors.
 void forward() {
-  setMotors(-motorSpeed, -motorSpeed);
+  setMotors(motorSpeed, motorSpeed);
 }
 
+void driveForward(int speed) {
+  setMotors(speed, speed);
+}
 
 // Drive backwards
 void backward() {
-  setMotors(motorSpeed, motorSpeed);
+  setMotors(-motorSpeed, -motorSpeed);
 }
 
 
 // Turn left while driving
 void turnLeft() {
-  setMotors(motorSpeed / 3, motorSpeed);
+  setMotors(turnSpeed / 2, turnSpeed);
 }
 
 
 // Turn right while driving
 void turnRight() {
-  setMotors(motorSpeed, motorSpeed / 3);
+  setMotors(turnSpeed, turnSpeed / 2);
 }
 
 
 // Turn left in place
 void spinLeft() {
-  setMotors(-motorSpeed, motorSpeed);
+  setMotors(-turnSpeed, turnSpeed);
 }
 
 
 // Turn right in place
 void spinRight() {
-  setMotors(motorSpeed, -motorSpeed);
+  setMotors(turnSpeed, -turnSpeed);
 }
 
 
@@ -160,28 +226,77 @@ void stopRobot() {
   setMotors(0, 0);
 }
 
+// Button: returns true once per press
+bool buttonPressed() {
+  int reading = digitalRead(buttonPin);
+
+  if (reading != lastButtonReading) {
+    lastDebounceTime = millis();
+  }
+
+  lastButtonReading = reading;
+
+  if (millis() - lastDebounceTime > debounceDelay) {
+    if (reading != buttonState) {
+      buttonState = reading;
+      if (buttonState == LOW) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 // =========================
 // Ultrasonic sensor
 // =========================
 
 // Returns distance in cm, or maxDistance if there is no echo
-float readDistance() {
-  // Clear trigger
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
-  // 10 µs pulse starts a ping
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
+// Fixed wiring version uses a shorter echo timeout and median-of-3 filtering
+// to reduce bad readings from wall jumps and sensor noise.
+float readDistance(int trigPin, int echoPin) {
 
-  // Echo time in µs (0 if no echo within 30 ms)
-  unsigned long duration = pulseIn(echoPin, HIGH, 30000);
-  if (duration == 0) return maxDistance; // nothing detected
+    digitalWrite(trigPin, LOW);
+    delayMicroseconds(2);
 
-  // Speed of sound, halved for round trip
-  float cm = duration * 0.0343 / 2.0;   
-  // Cap far readings at maxDistance (100cm), so far readings don't produce huge errors
-  return min(cm, maxDistance);
+    digitalWrite(trigPin, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trigPin, LOW);
+
+    unsigned long duration = pulseIn(echoPin, HIGH, 7000);
+
+    // No echo = nothing detected
+    if (duration == 0) {
+        return maxDistance;
+    }
+
+    float cm = duration * 0.0343 / 2.0;
+
+    if (cm > maxDistance) {
+        cm = maxDistance;
+    }
+
+    return cm;
+}
+
+// Median-of-3 filtering for the right wall sensor
+float readRightFiltered() {
+  float a = readDistance(rightTrigPin, rightEchoPin);
+  delay(10);
+
+  float b = readDistance(rightTrigPin, rightEchoPin);
+  delay(10);
+
+  float c = readDistance(rightTrigPin, rightEchoPin);
+
+  if ((a >= b && a <= c) || (a <= b && a >= c)) return a;
+  if ((b >= a && b <= c) || (b <= a && b >= c)) return b;
+  return c;
+}
+
+float readFrontDistance() {
+  return readDistance(frontTrigPin, frontEchoPin);
 }
 
 // =========================
@@ -189,50 +304,207 @@ float readDistance() {
 // =========================
 
 void resetPID() {
-  integral_side = 0;
-  prevError_side = 0;
-  lastTime = millis();
+  integral = 0.0;
+  previousError = 0.0;
+  lastPIDTime = millis();
+  lastGoodRight = wallSetPoint;
+  jumpCount = 0;
 }
 
-void wallFollowStep() {
-  // Calculate time since the previous loop (secs)
-  unsigned long now = millis();
-  float dt = (now - lastTime) / 1000.0;
-  if (dt <= 0) return;        // avoid dividing by zero in D
-  lastTime = now;
+// Tuned wall-follow control from the fixed wiring version.
+void wallFollowStep(float rightDistance) {
 
-  float currentDistance = readDistance();
+    unsigned long now = millis();
+    float dt = (now - lastPIDTime) / 1000.0;
 
-  // P: how far we are from set point
-  float error = currentDistance - set_point;
-  float P = Kp_side * error;
+    if (dt <= 0) {
+      return;
+    }
 
-  // I: accumulated error (optional)
-  integral_side += error * dt;
-  integral_side = constrain(integral_side, -100, 100);   // anti-windup
-  float I = Ki_side * integral_side;
+    lastPIDTime = now;
 
-  // D: how quickly the error is changing
-  float derivative_side = (error - prevError_side) / dt;
-  float D = Kd_side * derivative_side;
-  prevError_side = error;
+    // rightDistance > wallSetPoint means too far from wall -> steer right
+    // rightDistance < wallSetPoint means too close -> steer left
+    float error = rightDistance - wallSetPoint;
 
-  float pid = P + I + D;
-  pid = constrain(pid, -100, 100);   // limit how hard it can steer
+    float P = Kp * error;
 
-  // Wall is on the RIGHT: too far (error > 0) means steer right,
-  // so the left wheel speeds up and the right wheel slows down.
-  int leftSpeed  = constrain(baseSpeed + int(pid), -255, 255);
-  int rightSpeed = constrain(baseSpeed - int(pid), -255, 255);
+    integral += error * dt;
+    integral = constrain(integral, -100.0, 100.0);
+    float I = Ki * integral;
 
-  // On this car, negative = forward (see forward()), so flip the sign
-  setMotors(-leftSpeed, -rightSpeed);
+    float derivative = (error - previousError) / dt;
+    float D = Kd * derivative;
+    previousError = error;
 
-  Serial.print("dist: ");  Serial.print(currentDistance);
-  Serial.print("  err: "); Serial.print(error);
-  Serial.print("  pid: "); Serial.println(pid);
+    float correction = P + I + D;
+    correction = constrain(correction, -maxCorrection, maxCorrection);
 
-  delay(30);   // let echoes die out before the next ping
+    int leftSpeed = baseSpeed + int(correction);
+    int rightSpeed = baseSpeed - int(correction);
+
+    leftSpeed = constrain(leftSpeed, minMotorSpeed, maxMotorSpeed);
+    rightSpeed = constrain(rightSpeed, minMotorSpeed, maxMotorSpeed);
+
+    setMotors(leftSpeed, rightSpeed);
+
+    Serial.print("Right: ");
+    Serial.print(rightDistance);
+    Serial.print("  Error: ");
+    Serial.print(error);
+    Serial.print("  Correction: ");
+    Serial.print(correction);
+    Serial.print("  L: ");
+    Serial.print(leftSpeed);
+    Serial.print("  R: ");
+    Serial.println(rightSpeed);
+}
+
+//changes
+void wallFollowWithCorners() {
+
+    // ----- Read front sensor -----
+    float frontDistance = readFrontDistance();
+    delay(10);
+
+    // ----- Read filtered right sensor -----
+    float rightDistance = readRightFiltered();
+    delay(10);
+
+    if (fabs(rightDistance - lastGoodRight) > maxJump) {
+      jumpCount++;
+
+      if (jumpCount < jumpConfirm) {
+        Serial.print("GLITCH ignored: ");
+        Serial.println(rightDistance);
+        rightDistance = lastGoodRight;
+      }
+      else {
+        jumpCount = 0;
+        lastGoodRight = rightDistance;
+      }
+    }
+    else {
+      jumpCount = 0;
+      lastGoodRight = rightDistance;
+    }
+
+    Serial.print("front: ");
+    Serial.print(frontDistance);
+    Serial.print("  right: ");
+    Serial.println(rightDistance);
+
+    // =====================================
+    // CASE 1: INSIDE CORNER
+    // Wall suddenly appears in front
+    // =====================================
+    if (frontDistance < frontCornerDistance) {
+        Serial.println("INSIDE CORNER -> turning LEFT");
+
+        stopRobot();
+        delay(100);
+
+        unsigned long startTime = millis();
+
+        while (true) {
+            if (buttonPressed()) {
+                running = false;
+                stopRobot();
+                return;
+            }
+
+            float frontClear = readFrontDistance();
+            Serial.print("Turning left, front: ");
+            Serial.println(frontClear);
+
+            if (frontClear >= 35.0) {
+                break;
+            }
+
+            spinLeft();
+            delay(40);
+
+            if (millis() - startTime > 1800) {
+                break;
+            }
+        }
+
+        stopRobot();
+        delay(100);
+
+        wallLostCount = 0;
+        resetPID();
+        cornerCooldownUntil = millis() + 600;
+        return;
+    }
+
+    // Just finished an inside corner: don't treat far readings as a lost wall
+    if (millis() < cornerCooldownUntil && rightDistance > rightWallLostDistance) {
+        wallLostCount = 0;
+        driveForward(baseSpeed);
+        return;
+    }
+
+    // =====================================
+    // CASE 2: OUTSIDE CORNER
+    // Right wall suddenly disappears
+    // =====================================
+    if (rightDistance > rightWallLostDistance) {
+        wallLostCount++;
+    }
+    else {
+        wallLostCount = 0;
+    }
+
+    if (wallLostCount >= wallLostRequired) {
+        wallLostCount = 0;
+        Serial.println("OUTSIDE CORNER -> turning RIGHT");
+
+        driveForward(baseSpeed);
+        delay(250);
+
+        unsigned long startTime = millis();
+
+        while (true) {
+            if (buttonPressed()) {
+                running = false;
+                stopRobot();
+                return;
+            }
+
+            float rightWall = readRightFiltered();
+            Serial.print("Looking for right wall: ");
+            Serial.println(rightWall);
+
+            if (rightWall < 30.0 && millis() - startTime > 500) {
+                break;
+            }
+
+            turnRight();
+            delay(40);
+
+            if (millis() - startTime > 2000) {
+                break;
+            }
+        }
+
+        stopRobot();
+        delay(100);
+
+        wallLostCount = 0;
+        resetPID();
+        return;
+    }
+
+    // =====================================
+    // CASE 3: NORMAL / GRADUAL WALL
+    // =====================================
+    if (rightDistance > rightWallLostDistance) {
+        setMotors(baseSpeed + 15, baseSpeed - 15);
+        return;
+    }
+
+    wallFollowStep(rightDistance);
 }
 
 // =========================
@@ -240,7 +512,7 @@ void wallFollowStep() {
 // =========================
 
 void followMeStep() {
-  float currentDistance = readDistance();
+  float currentDistance = readDistance(frontTrigPin, frontEchoPin);
 
   // No echo: nothing in front, so stop instead of charging forward
   if (currentDistance >= maxDistance) {
@@ -262,8 +534,8 @@ void followMeStep() {
     if (speed < 0 && speed > -minSpeed) speed = -minSpeed;
   }
 
-  // On this car, negative = forward (see forward()), so flip the sign
-  setMotors(-speed, -speed);
+  // With the fixed wiring, positive speed moves forward.
+  setMotors(speed, speed);
 
   Serial.print("dist: ");    Serial.print(currentDistance);
   Serial.print("  err: ");   Serial.print(error);
@@ -278,6 +550,22 @@ void followMeStep() {
 
 void loop() {
 
+  if (buttonPressed()) {
+    running = !running;
+
+    if (running) {
+      followWall = true;
+      followMe = false;
+      Serial.println("START");
+      wallLostCount = 0;
+      resetPID();
+    }
+    else {
+      Serial.println("STOP");
+      stopRobot();
+    }
+  }
+
   if (Serial.available() > 0) {
 
     char command = Serial.read();
@@ -287,8 +575,10 @@ void loop() {
       followMe = !followMe;
       followWall = false;
       if (followMe) {
+        running = true;
         Serial.println("Follow me ON");
       } else {
+        running = false;
         stopRobot();
         Serial.println("Follow me OFF");
       }
@@ -351,16 +641,30 @@ void loop() {
     }
 
     else if (command == 'u') {
-      // Print one sensor reading (handy for testing wiring)
-      Serial.print("dist: ");
-      Serial.println(readDistance());
+
+      float front =
+        readDistance(frontTrigPin, frontEchoPin);
+
+      delay(30);
+
+      float right =
+        readDistance(rightTrigPin, rightEchoPin);
+
+      Serial.print("front: ");
+      Serial.print(front);
+
+      Serial.print(" cm   right: ");
+      Serial.print(right);
+
+      Serial.println(" cm");
     }
   }
 
-  if (followWall) {
-    wallFollowStep();
+  // Start wall following from the button toggle, not from a USB 'f' command.
+  if (running && followWall) {
+    wallFollowWithCorners();
   }
-  else if (followMe) {
+  else if (running && followMe) {
     followMeStep();
   }
 }
