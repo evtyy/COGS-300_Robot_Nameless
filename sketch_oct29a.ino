@@ -29,6 +29,14 @@ const int frontEchoPin = 13;
 
 
 // =====================================================
+// IR SENSOR
+// =====================================================
+
+const int leftIRPin = A2;
+const int middleIRPin = A1;
+const int rightIRPin = A0;
+
+// =====================================================
 // BUTTON
 // =====================================================
 
@@ -42,6 +50,32 @@ int buttonState = HIGH;
 unsigned long lastDebounceTime = 0;
 const unsigned long debounceDelay = 30;
 
+// =====================================================
+// ENCODERS
+// =====================================================
+
+const int leftEncoderPin = A3;
+const int rightEncoderPin = A4;
+
+int lastLeftEncoderState = LOW;
+int lastRightEncoderState = LOW;
+
+unsigned long leftEncoderCount = 0;
+unsigned long rightEncoderCount = 0;
+
+
+// =====================================================
+// ENCODER TELEMETRY
+// =====================================================
+
+unsigned long lastTelemetryTime = 0;
+const unsigned long telemetryInterval = 100;
+
+unsigned long lastLeftCount = 0;
+unsigned long lastRightCount = 0;
+
+float leftTicksPerSecond = 0.0;
+float rightTicksPerSecond = 0.0;
 
 // =====================================================
 // MOTOR SETTINGS
@@ -1217,6 +1251,133 @@ void followMeStep() {
   delay(20);
 }
 
+// =====================================================
+// UPDATE ENCODERS
+// =====================================================
+
+void updateEncoders() {
+
+  int leftState =
+      digitalRead(leftEncoderPin);
+
+  int rightState =
+      digitalRead(rightEncoderPin);
+
+
+  // Count LOW -> HIGH transition
+  if (
+      leftState == HIGH &&
+      lastLeftEncoderState == LOW
+  ) {
+    leftEncoderCount++;
+  }
+
+
+  if (
+      rightState == HIGH &&
+      lastRightEncoderState == LOW
+  ) {
+    rightEncoderCount++;
+  }
+
+
+  lastLeftEncoderState =
+      leftState;
+
+  lastRightEncoderState =
+      rightState;
+}
+
+
+// =====================================================
+// PRINT ENCODER TELEMETRY
+// =====================================================
+
+void printEncoderTelemetry() {
+
+  unsigned long now = millis();
+
+
+  if (
+      now - lastTelemetryTime <
+      telemetryInterval
+  ) {
+    return;
+  }
+
+
+  unsigned long dt =
+      now - lastTelemetryTime;
+
+
+  unsigned long leftNewTicks =
+      leftEncoderCount -
+      lastLeftCount;
+
+
+  unsigned long rightNewTicks =
+      rightEncoderCount -
+      lastRightCount;
+
+
+  leftTicksPerSecond =
+      leftNewTicks * 1000.0 / dt;
+
+
+  rightTicksPerSecond =
+      rightNewTicks * 1000.0 / dt;
+
+
+  // CSV:
+  // time,left total,right total,left speed,right speed
+
+  Serial.print(now);
+  Serial.print(",");
+
+  Serial.print(leftEncoderCount);
+  Serial.print(",");
+
+  Serial.print(rightEncoderCount);
+  Serial.print(",");
+
+  Serial.print(leftTicksPerSecond);
+  Serial.print(",");
+
+  Serial.println(rightTicksPerSecond);
+
+
+  lastLeftCount =
+      leftEncoderCount;
+
+  lastRightCount =
+      rightEncoderCount;
+
+  lastTelemetryTime =
+      now;
+}
+
+
+
+// =====================================================
+// IR SENSOR TEST
+// =====================================================
+
+void printIRSensors() {
+
+  int leftIR = digitalRead(leftIRPin);
+  int middleIR = digitalRead(middleIRPin);
+  int rightIR = digitalRead(rightIRPin);
+
+  Serial.print("IR | L=");
+  Serial.print(leftIR);
+
+  Serial.print(" M=");
+  Serial.print(middleIR);
+
+  Serial.print(" R=");
+  Serial.println(rightIR);
+}
+
 
 // =====================================================
 // SETUP
@@ -1248,6 +1409,10 @@ void setup() {
   );
 
 
+  pinMode(leftIRPin, INPUT);
+  pinMode(middleIRPin, INPUT);
+  pinMode(rightIRPin, INPUT);
+
   // Front ultrasonic
 
   pinMode(
@@ -1268,6 +1433,24 @@ void setup() {
       INPUT_PULLUP
   );
 
+  // Encoders
+
+pinMode(
+    leftEncoderPin,
+    INPUT
+);
+
+pinMode(
+    rightEncoderPin,
+    INPUT
+);
+
+lastLeftEncoderState =
+    digitalRead(leftEncoderPin);
+
+lastRightEncoderState =
+    digitalRead(rightEncoderPin);
+
 
   // Serial
 
@@ -1275,6 +1458,9 @@ void setup() {
       115200
   );
 
+  Serial.println(
+    "t_ms,left_count,right_count,left_ticks_s,right_ticks_s"
+  );
 
   stopRobot();
 
@@ -1296,6 +1482,10 @@ void setup() {
 // =====================================================
 
 void loop() {
+  
+  updateEncoders();
+  printEncoderTelemetry();
+  printIRSensors();
 
   // ===================================================
   // BUTTON START / STOP
