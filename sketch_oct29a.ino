@@ -185,6 +185,26 @@ unsigned long lastPIDTime = 0;
 
 bool followWall = false;
 bool followMe = false;
+bool followLine = false;
+
+// =====================================================
+// LINE FOLLOWING
+// =====================================================
+
+// CHANGE TO HIGH if your test shows:
+// white tape = 1
+const int WHITE = LOW;
+
+// Line-following motor speeds
+const int lineBaseSpeed = 180;
+const int lineTurnSpeed = 210;
+const int lineSlowSpeed = 130;
+
+// Remember which direction the line was last seen
+// -1 = left
+//  0 = center
+//  1 = right
+int lastLineDirection = 0;
 
 
 // =====================================================
@@ -1378,6 +1398,232 @@ void printIRSensors() {
   Serial.println(rightIR);
 }
 
+// =====================================================
+// LINE FOLLOWING
+// =====================================================
+
+void lineFollowStep() {
+
+  int leftIR =
+      digitalRead(leftIRPin);
+
+  int middleIR =
+      digitalRead(middleIRPin);
+
+  int rightIR =
+      digitalRead(rightIRPin);
+
+
+  bool leftWhite =
+      (leftIR == WHITE);
+
+  bool middleWhite =
+      (middleIR == WHITE);
+
+  bool rightWhite =
+      (rightIR == WHITE);
+
+
+  // ===================================================
+  // DEBUG
+  // ===================================================
+
+  Serial.print("LINE | L=");
+  Serial.print(leftIR);
+
+  Serial.print(" M=");
+  Serial.print(middleIR);
+
+  Serial.print(" R=");
+  Serial.println(rightIR);
+
+
+  // ===================================================
+  // CENTER SENSOR ON WHITE
+  // Go straight
+  // ===================================================
+
+  if (
+      !leftWhite &&
+      middleWhite &&
+      !rightWhite
+  ) {
+
+    setMotors(
+        lineBaseSpeed,
+        lineBaseSpeed
+    );
+
+    lastLineDirection = 0;
+
+    return;
+  }
+
+
+  // ===================================================
+  // LEFT SENSOR SEES WHITE
+  // Line is toward LEFT
+  // Turn LEFT
+  // ===================================================
+
+  if (
+      leftWhite &&
+      !rightWhite
+  ) {
+
+    setMotors(
+        lineSlowSpeed,
+        lineTurnSpeed
+    );
+
+    lastLineDirection = -1;
+
+    return;
+  }
+
+
+  // ===================================================
+  // RIGHT SENSOR SEES WHITE
+  // Line is toward RIGHT
+  // Turn RIGHT
+  // ===================================================
+
+  if (
+      rightWhite &&
+      !leftWhite
+  ) {
+
+    setMotors(
+        lineTurnSpeed,
+        lineSlowSpeed
+    );
+
+    lastLineDirection = 1;
+
+    return;
+  }
+
+
+  // ===================================================
+  // LEFT + MIDDLE
+  // Still correct LEFT
+  // ===================================================
+
+  if (
+      leftWhite &&
+      middleWhite &&
+      !rightWhite
+  ) {
+
+    setMotors(
+        lineSlowSpeed,
+        lineTurnSpeed
+    );
+
+    lastLineDirection = -1;
+
+    return;
+  }
+
+
+  // ===================================================
+  // MIDDLE + RIGHT
+  // Still correct RIGHT
+  // ===================================================
+
+  if (
+      !leftWhite &&
+      middleWhite &&
+      rightWhite
+  ) {
+
+    setMotors(
+        lineTurnSpeed,
+        lineSlowSpeed
+    );
+
+    lastLineDirection = 1;
+
+    return;
+  }
+
+
+  // ===================================================
+  // ALL THREE SEE WHITE
+  //
+  // Could be a wide part of tape / intersection.
+  // Keep moving forward.
+  // ===================================================
+
+  if (
+      leftWhite &&
+      middleWhite &&
+      rightWhite
+  ) {
+
+    setMotors(
+        lineBaseSpeed,
+        lineBaseSpeed
+    );
+
+    return;
+  }
+
+
+  // ===================================================
+  // NO SENSOR SEES WHITE
+  //
+  // We lost the line.
+  // Search in the LAST direction where we saw it.
+  // ===================================================
+
+  if (
+      !leftWhite &&
+      !middleWhite &&
+      !rightWhite
+  ) {
+
+    if (lastLineDirection < 0) {
+
+      // Search LEFT
+      setMotors(
+          120,
+          lineTurnSpeed
+      );
+    }
+
+    else if (lastLineDirection > 0) {
+
+      // Search RIGHT
+      setMotors(
+          lineTurnSpeed,
+          120
+      );
+    }
+
+    else {
+
+      // We don't know where the line went.
+      // Move slowly forward.
+      setMotors(
+          100,
+          100
+      );
+    }
+
+    return;
+  }
+
+
+  // ===================================================
+  // FALLBACK
+  // ===================================================
+
+  setMotors(
+      lineBaseSpeed,
+      lineBaseSpeed
+  );
+}
 
 // =====================================================
 // SETUP
@@ -1503,6 +1749,8 @@ void loop() {
 
       followMe = false;
 
+      followLine = false;
+
 
       wallLostCount = 0;
 
@@ -1522,6 +1770,8 @@ void loop() {
       followWall = false;
 
       followMe = false;
+
+      followLine = false;
 
 
       stopRobot();
@@ -1554,6 +1804,9 @@ void loop() {
           !followMe;
 
       followWall =
+          false;
+
+      followLine = 
           false;
 
 
@@ -1590,6 +1843,9 @@ void loop() {
       followMe =
           false;
 
+      followLine =
+          false;
+
 
       if (followWall) {
 
@@ -1620,6 +1876,45 @@ void loop() {
       }
     }
 
+    // ===================================================
+// LINE FOLLOW
+// ===================================================
+
+else if (command == 'l') {
+
+  followLine =
+      !followLine;
+
+  followWall =
+      false;
+
+  followMe =
+      false;
+
+
+  if (followLine) {
+
+    running = true;
+
+    lastLineDirection = 0;
+
+    Serial.println(
+        "LINE FOLLOW ON"
+    );
+  }
+
+  else {
+
+    running = false;
+
+    stopRobot();
+
+    Serial.println(
+        "LINE FOLLOW OFF"
+    );
+  }
+}
+
 
     // FORWARD
 
@@ -1630,6 +1925,8 @@ void loop() {
       followWall = false;
 
       followMe = false;
+
+      followLine = false;
 
       forward();
     }
@@ -1645,6 +1942,8 @@ void loop() {
 
       followMe = false;
 
+      followLine = false;
+
       backward();
     }
 
@@ -1658,6 +1957,8 @@ void loop() {
       followWall = false;
 
       followMe = false;
+
+      followLine = false;
 
       turnLeft();
     }
@@ -1673,6 +1974,8 @@ void loop() {
 
       followMe = false;
 
+      followLine = false;
+
       turnRight();
     }
 
@@ -1686,6 +1989,8 @@ void loop() {
       followWall = false;
 
       followMe = false;
+
+      followLine = false;
 
       spinLeft();
     }
@@ -1701,6 +2006,8 @@ void loop() {
 
       followMe = false;
 
+      followLine = false;
+
       spinRight();
     }
 
@@ -1714,6 +2021,8 @@ void loop() {
       followWall = false;
 
       followMe = false;
+
+      followLine = false;
 
       stopRobot();
     }
@@ -1763,20 +2072,29 @@ void loop() {
   // RUN
   // ===================================================
 
-  if (
-      running &&
-      followWall
-  ) {
+if (
+    running &&
+    followWall
+) {
 
-    wallFollowWithCorners();
+  wallFollowWithCorners();
+}
 
-  }
+else if (
+    running &&
+    followMe
+) {
 
-  else if (
-      running &&
-      followMe
-  ) {
+  followMeStep();
+}
 
-    followMeStep();
-  }
+else if (
+    running &&
+    followLine
+) {
+
+  lineFollowStep();
+}
+
+  
 }
