@@ -35,6 +35,7 @@ const int frontEchoPin = 11;
 
 const int servoPin = 9;
 Servo frontServo;
+bool servoHeld = false;
 
 // Calibrate these with the 'v' command:
 const int servoCenter    = 90;    // sensor points straight ahead
@@ -67,34 +68,6 @@ int buttonState = HIGH;
 
 unsigned long lastDebounceTime = 0;
 const unsigned long debounceDelay = 30;
-
-
-// =====================================================
-// ENCODERS
-// =====================================================
-
-const int leftEncoderPin = A3;
-const int rightEncoderPin = A4;
-
-int lastLeftEncoderState = LOW;
-int lastRightEncoderState = LOW;
-
-unsigned long leftEncoderCount = 0;
-unsigned long rightEncoderCount = 0;
-
-
-// =====================================================
-// ENCODER TELEMETRY
-// =====================================================
-
-unsigned long lastTelemetryTime = 0;
-const unsigned long telemetryInterval = 100;
-
-unsigned long lastLeftCount = 0;
-unsigned long lastRightCount = 0;
-
-float leftTicksPerSecond = 0.0;
-float rightTicksPerSecond = 0.0;
 
 
 // =====================================================
@@ -314,11 +287,12 @@ const int wideHalfSteps = 20;     // first search
 const int narrowHalfSteps = 3;    // re-aim while approaching
 
 const float objectDetectRange = 90.0;     // cm, ignore anything farther
-const float touchDistance = 6.0;          // cm, close enough: final push
-const unsigned long touchPushTime = 250;  // ms forward after reaching touchDistance
+const float touchDistance = 10.0;          // cm, close enough: final push
+const int touchPushSpeed = 140;
+const unsigned long touchPushTime = 500;  // ms forward after reaching touchDistance
 
-const int objectDriveSpeed = 110;
-const unsigned long driveChunkTime = 700; // ms to drive before re-aiming
+const int objectDriveSpeed = 150;
+const unsigned long driveChunkTime = 800; // ms to drive before re-aiming
 const float objectLostJump = 25.0;        // cm jump while driving = drifted off
 
 bool objectFound = false;   // have a target: use the narrow sweep
@@ -327,9 +301,9 @@ bool entryDriveDone = false;
 bool objectDone = false;    // touched it
 
 // ---------- Servo sweep object detection ----------
-const int sweepStepDeg = 5;                 // degrees between readings
-const unsigned long servoStepSettle = 40;   // ms after each step before reading
-const int wideSweepSpan = 90;               // second try: 90 deg each side
+const int sweepStepDeg = 10;                 // degrees between readings
+const unsigned long servoStepSettle = 80;   // ms after each step before reading
+const int wideSweepSpan = 70;               // second try: 90 deg each side
 const int narrowSweepSpan = 20;             // re-aim while approaching
 
 // Course knowledge: past the white line, the 3 objects are about the same
@@ -337,28 +311,28 @@ const int narrowSweepSpan = 20;             // re-aim while approaching
 // forward first (entry drive), so the objects spread wider: sweep 90 deg
 // each side and pick the WIDEST object (leftmost could be a wall edge).
 const bool pickLeftmostFirst = false;       // true = pick leftmost instead of widest
-const int  firstSweepFrom = -90;            // deg (left +): 90 deg right
-const int  firstSweepTo   = 90;             // deg: 90 deg left
+const int  firstSweepFrom = -70;            // deg (left +): 90 deg right
+const int  firstSweepTo   = 70;             // deg: 90 deg left
 
 // If nothing is found: hardcoded guess, turn this far left and drive at it
 const int objectGuessLeftDeg = 30;
 
 // On entering the area: drive straight a bit first so the objects are
 // closer and the walls fall outside the sweep.
-const int entryDriveSpeed = 90;
+const int entryDriveSpeed = 230;
 const unsigned long entryDriveTime = 1000;  // ms
-const float entryFrontStop = 45.0;          // cm: stop early if something is this close
+const float entryFrontStop = 20.0;          // cm: stop early if something is this close
 const float sameObjectJump = 10.0;          // cm: neighbours within this = same object
 const int minObjectPoints = 2;              // readings needed to count as an object (1 = noise)
 const int maxGapPoints = 1;
 // The ultrasonic beam is wide (~15 deg each side), so a close object shows
 // up over many angles. Width is measured only from the "core" readings
-// (within coreBand cm of the object's closest point), minus the beam spread.
+// (within coreBand cm of the object's closest point).
 const float coreBand = 4.0;                 // cm
-const int beamSpreadDeg = 20;               // deg subtracted from the core angle
+const int beamSpreadDeg = 20;               // (now only used for the printed width estimate)
 // On the first search, skip anything touching the ends of the sweep:
 // it continues past the edge, so it is almost always a wall.
-const bool skipEdgeObjects = true;
+const bool skipEdgeObjects = false;
 // While driving: drive at least this long before "lost" can stop it,
 // and ignore no-echo readings (100) completely.
 const unsigned long minDriveBeforeLost = 300;  // ms                 // missed readings (no echo) allowed inside one object
@@ -370,7 +344,7 @@ const bool pickLargest = true;
 
 // All objects start more than 30 cm away, so on the first search
 // anything closer is ignored (robot's own parts, walls right beside it).
-const float minObjectDistance = 10.0;
+const float minObjectDistance = 15.0;
 
 // Turning the robot to face the target (calibrate with 't')
 const int aimTurnSpeed = 150;   // was 110: small turns didn't move at all
@@ -991,66 +965,6 @@ void followMeStep() {
 
 
 // =====================================================
-// UPDATE ENCODERS
-// =====================================================
-
-void updateEncoders() {
-
-  int leftState = digitalRead(leftEncoderPin);
-  int rightState = digitalRead(rightEncoderPin);
-
-  // Count LOW -> HIGH transition
-  if (leftState == HIGH && lastLeftEncoderState == LOW) {
-    leftEncoderCount++;
-  }
-
-  if (rightState == HIGH && lastRightEncoderState == LOW) {
-    rightEncoderCount++;
-  }
-
-  lastLeftEncoderState = leftState;
-  lastRightEncoderState = rightState;
-}
-
-
-// =====================================================
-// PRINT ENCODER TELEMETRY
-// =====================================================
-
-void printEncoderTelemetry() {
-
-  unsigned long now = millis();
-
-  if (now - lastTelemetryTime < telemetryInterval) {
-    return;
-  }
-
-  unsigned long dt = now - lastTelemetryTime;
-
-  unsigned long leftNewTicks = leftEncoderCount - lastLeftCount;
-  unsigned long rightNewTicks = rightEncoderCount - lastRightCount;
-
-  leftTicksPerSecond = leftNewTicks * 1000.0 / dt;
-  rightTicksPerSecond = rightNewTicks * 1000.0 / dt;
-
-  // CSV: time,left total,right total,left speed,right speed
-  Serial.print(now);
-  Serial.print(F(","));
-  Serial.print(leftEncoderCount);
-  Serial.print(F(","));
-  Serial.print(rightEncoderCount);
-  Serial.print(F(","));
-  Serial.print(leftTicksPerSecond);
-  Serial.print(F(","));
-  Serial.println(rightTicksPerSecond);
-
-  lastLeftCount = leftEncoderCount;
-  lastRightCount = rightEncoderCount;
-  lastTelemetryTime = now;
-}
-
-
-// =====================================================
 // IR SENSOR TEST
 // =====================================================
 
@@ -1369,12 +1283,88 @@ int sweepForClosest(int half, float &bestDist) {
   return best;
 }
 
+void finishObjectTouch() {
+
+  stopRobot();
+
+  Serial.println("OBJ: FINAL PUSH");
+
+  driveForward(touchPushSpeed);
+
+  if (!waitMs(touchPushTime)) {
+    stopRobot();
+    return;
+  }
+
+  // Permanently stop this run
+  stopRobot();
+
+  objectDone = true;
+  objectFound = false;
+
+  running = false;
+  autoMode = false;
+
+  followObject = false;
+  followWall = false;
+  followLine = false;
+  followMe = false;
+  followLeftWall = false;
+  followHardWall = false;
+
+  frontServo.detach();
+  servoHeld = false;
+
+  digitalWrite(enA, LOW);
+  digitalWrite(enB, LOW);
+
+  Serial.println("OBJ: TASK COMPLETE");
+  Serial.println("ALL MOTORS AND SERVO STOPPED");
+}
+
 // Drive toward the object for one chunk, then stop so we can re-aim
 void driveTowardObject(float startDist) {
 
-  float closest = startDist;
+  stopRobot();
+
+  float d = readServoSensorFiltered();
+
+  Serial.print("BEFORE DRIVING: ");
+  Serial.println(d);
+
+  // Confirm a valid object ahead
+  if (d < 2.0 || d >= objectDetectRange) {
+    Serial.println("OBJ: NO VALID TARGET");
+    return;
+  }
+
+  // Reject unexpected distance changes
+  if (fabs(d - startDist) > objectLostJump) {
+    Serial.println("OBJ: ALIGNMENT FAILED");
+    return;
+  }
+
+if (d <= touchDistance) {
+
+  stopRobot();
+
+  float confirm = readServoSensorFiltered();
+
+  if (confirm >= 2.0 &&
+      confirm <= touchDistance) {
+
+    finishObjectTouch();
+  }
+
+  return;
+}
+
   unsigned long t0 = millis();
-  int jumpRun = 0;
+
+  int closeCount = 0;
+  int lostCount = 0;
+
+  Serial.println("OBJ: DRIVING FORWARD");
 
   driveForward(objectDriveSpeed);
 
@@ -1385,47 +1375,66 @@ void driveTowardObject(float startDist) {
       autoMode = false;
       followObject = false;
       stopRobot();
-      Serial.println(F("STOP"));
       return;
     }
 
-    float d = readFrontDistance();
+    d = readFrontDistance();
 
-    // Close enough: push in to touch, then stop for good
-    if (d <= touchDistance) {
-      driveForward(objectDriveSpeed);
-      delay(touchPushTime);
+    Serial.print("DRIVING | DISTANCE: ");
+    Serial.println(d);
+
+    // Invalid or unexpected reading
+    if (d < 2.0 ||
+        d >= objectDetectRange ||
+        d > startDist + objectLostJump) {
+
       stopRobot();
-      objectDone = true;
-      Serial.println(F("OBJ: TOUCHED"));
+      lostCount++;
+
+      if (lostCount >= 2) {
+        Serial.println("OBJ: LOST TARGET");
+        return;
+      }
+
+      if (!waitMs(60)) return;
+      continue;
+    }
+
+    lostCount = 0;
+
+    // Check whether object is reached
+    if (d <= touchDistance) {
+
+      stopRobot();
+      closeCount++;
+
+if (closeCount >= 3) {
+  finishObjectTouch();
+  return;
+}
+
+    } else {
+
+      closeCount = 0;
+
+      int speed = objectDriveSpeed;
+
+      if (d < 20.0) {
+        speed = 110;
+      }
+
+      driveForward(speed);
+    }
+
+    if (!waitMs(60)) {
+      stopRobot();
       return;
     }
-
-    // No echo: ignore this reading
-    if (d >= maxDistance) {
-      delay(15);
-      continue;
-    }
-
-    // Distance jumped up 3 times in a row: we drifted off the object.
-    // Not checked in the first minDriveBeforeLost ms so it always moves.
-    if (millis() - t0 > minDriveBeforeLost && d > closest + objectLostJump) {
-      jumpRun++;
-      if (jumpRun >= 3) {
-        Serial.println(F("OBJ: lost while driving, re-aim"));
-        break;
-      }
-      delay(15);
-      continue;
-    }
-    jumpRun = 0;
-
-    if (d < closest) closest = d;
-
-    delay(15);
   }
 
   stopRobot();
+
+  Serial.println("OBJ: DRIVE COMPLETE, RE-AIMING");
 }
 
 // One full cycle: sweep, face the closest object, drive a bit
@@ -1479,8 +1488,6 @@ int servoAngleNow = -1;
 // true while sweeping: servo stays attached between steps (motors are
 // stopped then). Detaching every step can cut a pulse short, which makes
 // the servo jerk to a random angle.
-bool servoHeld = false;
-
 // Move the servo, wait for it to get there, then DETACH it.
 // While attached, the servo stops the left motor from working on this
 // robot, so it is only attached while it is actually moving. A detached
@@ -1502,6 +1509,13 @@ void setServo(int angle) {
 
   frontServo.write(angle);        // set the target first so it doesn't jump to 90
   frontServo.attach(servoPin, 500, 2500);   // wider pulse range = full travel
+  if (!frontServo.attached()) {
+  Serial.println("ERROR: SERVO ATTACH FAILED");
+  stopRobot();
+  return false;
+}
+
+Serial.println("SERVO ATTACHED SUCCESSFULLY");
 
   // about 3 ms per degree, at least servoMinHold, at most servoMoveTime
   unsigned long wait = (servoAngleNow < 0) ? servoMoveTime : (unsigned long)moved * 3;
@@ -1534,11 +1548,16 @@ unsigned long lastFrontGlance = 0;
 
 // Median of 3 readings from the (servo) front sensor
 float readServoSensorFiltered() {
+
   float a = readFrontDistance();
-  delay(6);
+  delay(60);
+
   float b = readFrontDistance();
-  delay(6);
+  delay(60);
+
   float c = readFrontDistance();
+  delay(60);
+
   return median3(a, b, c);
 }
 
@@ -1746,7 +1765,9 @@ bool servoSweepRange(int fromDeg, int toDeg, int &targetLeftDeg, float &targetDi
     setServo(leftDegToServo(deg));
     delay(servoStepSettle);
 
-    float d = readFrontDistance();
+    // FIX: median of 3 instead of one raw reading, so widths and edges
+    // are not jumpy (single bad echoes used to split or shrink objects)
+    float d = readServoSensorFiltered();
     sweepAngle[n] = deg;
     sweepDist[n]  = d;
     n++;
@@ -1770,7 +1791,11 @@ bool servoSweepRange(int fromDeg, int toDeg, int &targetLeftDeg, float &targetDi
   while (i < n) {
 
     // Out of range, or (first search only) too close to be a real object
-    bool tooClose = (!objectFound && sweepDist[i] < minObjectDistance);
+float minValidDistance =
+    objectFound ? 2.0 : minObjectDistance;
+
+bool tooClose = sweepDist[i] < minValidDistance;
+
     if (sweepDist[i] >= objectDetectRange || tooClose) { i++; continue; }
 
     int start = i;
@@ -1784,10 +1809,11 @@ bool servoSweepRange(int fromDeg, int toDeg, int &targetLeftDeg, float &targetDi
       int j = i + 1;
       int gap = 0;
       while (j < n && gap < maxGapPoints && sweepDist[j] >= objectDetectRange) { j++; gap++; }
-      if (j >= n) break;
-      bool ok = sweepDist[j] < objectDetectRange &&
-                !(!objectFound && sweepDist[j] < minObjectDistance) &&
-                fabs(sweepDist[j] - sweepDist[i]) < sameObjectJump;
+bool ok = j < n &&
+          sweepDist[j] < objectDetectRange &&
+          sweepDist[j] >= minValidDistance &&
+          fabs(sweepDist[j] - sweepDist[i])
+          < sameObjectJump;
       if (!ok) break;
       i = j;
       count++;
@@ -1803,30 +1829,39 @@ bool servoSweepRange(int fromDeg, int toDeg, int &targetLeftDeg, float &targetDi
         coreLast = k;
       }
     }
-    int coreDeg = sweepAngle[coreLast] - sweepAngle[coreFirst] + sweepStepDeg - beamSpreadDeg;
-    if (coreDeg < sweepStepDeg) coreDeg = sweepStepDeg;
 
-    // Physical width estimate: distance x core angle (radians)
-    float widthCm = minD * coreDeg * 3.14159 / 180.0;
+    // FIX: raw angular span of the core, no beam-spread subtraction and
+    // no clamp. The old code subtracted 20 deg, which with 5 deg steps
+    // pushed almost every object to the 5 deg minimum, so every object
+    // got the same "width" and the pick was basically random.
+    int spanDeg = sweepAngle[coreLast] - sweepAngle[coreFirst] + sweepStepDeg;
+
+    // Width-like score: distance x angular span (radians)
+    float widthCm = minD * spanDeg * 3.14159 / 180.0;
     int centerDeg = (sweepAngle[coreFirst] + sweepAngle[coreLast]) / 2;
 
     Serial.print(F("  OBJECT at "));
     Serial.print(centerDeg);
     Serial.print(F(" deg, closest="));
     Serial.print(minD);
-    Serial.print(F(" cm, width~"));
+    Serial.print(F(" cm, span="));
+    Serial.print(spanDeg);
+    Serial.print(F(" deg, width~"));
     Serial.print(widthCm);
     Serial.println(F(" cm"));
 
     // Score: widest object on the first search, closest while approaching
     // First search: leftmost (course knowledge) or widest.
     // While approaching: closest, to keep tracking the chosen target.
-    bool touchesEdge = (start == 0 || end == n - 1);
-    if (!objectFound && skipEdgeObjects && touchesEdge) {
-      Serial.println(F("    (touches sweep edge: probably a wall, skipped)"));
-      i++;
-      continue;
-    }
+ bool touchesEdge = (start == 0 || end == n - 1);
+
+if (!objectFound && touchesEdge) {
+
+  // Reduce priority instead of rejecting
+  widthCm = widthCm * 0.7;
+
+  Serial.println(F("EDGE OBJECT: reduced priority"));
+}
 
     float score;
     if (!objectFound && pickLeftmostFirst) score = 1000.0 + centerDeg;   // larger angle = more left
@@ -1854,23 +1889,51 @@ void objectDetectionStepServo() {
   }
 
   // First step only: drive forward a bit before searching
-  if (!entryDriveDone) {
-    entryDriveDone = true;
-    Serial.println(F("OBJ: entry drive forward"));
-    setServo(servoCenter);
-    unsigned long t0 = millis();
-    setMotors(entryDriveSpeed, entryDriveSpeed);
-    while (millis() - t0 < entryDriveTime) {
-      float f = readFrontDistance();
-      if (f < entryFrontStop) {
-        Serial.print(F("OBJ: entry stop, front ")); Serial.println(f);
-        break;
-      }
-      if (!waitMs(30)) return;
+if (!entryDriveDone) {
+
+  entryDriveDone = true;
+
+  stopRobot();
+
+  // Point the sensor straight ahead
+  setServo(servoCenter);
+  frontServo.detach();
+  servoHeld = false;
+
+  if (!waitMs(200)) return;
+
+  Serial.println("OBJ: ENTRY DRIVE START");
+
+  unsigned long t0 = millis();
+
+  while (millis() - t0 < entryDriveTime) {
+
+    float f = readFrontDistance();
+
+    if (f < entryFrontStop) {
+      Serial.println("OBJ: OBSTACLE AHEAD");
+      break;
     }
-    stopRobot();
-    if (!waitMs(200)) return;
+
+    driveForward(entryDriveSpeed);
+
+    if (!waitMs(60)) return;
   }
+
+  // Completely stop before scanning
+  stopRobot();
+
+  digitalWrite(enA, LOW);
+  digitalWrite(enB, LOW);
+
+  if (!waitMs(300)) return;
+
+  // Force servo to update its position
+  servoAngleNow = -1;
+
+  Serial.println("OBJ: ENTRY COMPLETE");
+  Serial.println("OBJ: START SCANNING");
+}
 
   stopRobot();
 
