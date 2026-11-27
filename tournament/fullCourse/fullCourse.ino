@@ -29,7 +29,7 @@ void logClear() {
 void logWrite(byte phase, float right, float front) {
   if (logCount >= logMax) return;
   int a = 2 + logCount * 4;
-  unsigned long t = (millis() - logStart) / 100;
+  unsigned long t = (millis() - logStart) / 200;   // 0.2 s units, up to 51 s
   EEPROM.update(a,     phase);
   EEPROM.update(a + 1, (byte)min(t, 255UL));
   EEPROM.update(a + 2, (byte)constrain((int)right, 0, 255));
@@ -46,7 +46,7 @@ void logPrint() {
   Serial.println(F("time_s\tphase\tright_cm\tfront_cm   (phase 1x = phase change into x)"));
   for (int i = 0; i < count; i++) {
     int a = 2 + i * 4;
-    Serial.print(EEPROM.read(a + 1) / 10.0, 1); Serial.print('\t');
+    Serial.print(EEPROM.read(a + 1) / 5.0, 1); Serial.print('\t');
     Serial.print(EEPROM.read(a));               Serial.print('\t');
     Serial.print(EEPROM.read(a + 2));           Serial.print('\t');
     Serial.println(EEPROM.read(a + 3));
@@ -163,7 +163,7 @@ const float maxDistance = 100.0;
 // =====================================================
 
 // Desired distance from right wall
-const float wallSetPoint = 13.0;   // was 10: robot got stuck against the right wall
+const float wallSetPoint = 10.0;   // was 10: robot got stuck against the right wall
 
 
 // =====================================================
@@ -350,13 +350,30 @@ const float hwMaxRightErr = 8.0;          // cm past wallSetPoint
 // sensor. Open directions (far readings) are the paths. Openings well to
 // the RIGHT are the dead end and are skipped; of the rest, the one
 // closest to straight ahead is taken (the middle path).
-const bool  useForkLook     = true;
+const bool  useForkLook     = true;      // (only used when useLeftWallSection = false)
+
+// LEFT WALL SECTION: after the 90 deg right turn, follow the LEFT wall
+// (front sensor turned left on the servo) all the way to the white line.
+// Following the left wall never enters the dead end, so no fork logic.
+// false = old right-wall + fork plan.
+const bool  useLeftWallSection = true;
+
+// true = the side ultrasonic (pins A4/A5) is now mounted on the LEFT.
+// Left wall following then uses it directly, and the servo stays pointed
+// FORWARD to watch for walls ahead (no glances). readRightDistance()
+// and readRightFiltered() return the LEFT distance in this case.
+const bool  sideSensorOnLeft = true;
 const int   forkLookFrom    = -80;        // deg (left +)
 const int   forkLookTo      = 80;
 const int   forkLookStep    = 10;
 const float forkOpenDist    = 55.0;       // cm: reading this far = open path
 const int   forkMinOpenPts  = 2;          // readings in a row for a real path
-const int   forkRightLimit  = -30;        // deg: openings centred further right = dead end
+const int   forkRightLimit  = -30;        // deg: (angle rule only) further right = dead end
+// false = pick the 2nd opening from the right (works even if the robot is
+// tilted). true = old rule: opening closest to straight ahead.
+const bool  forkPickByAngle = false;
+const int   forkDeadEndAngle = -30;       // deg: rightmost opening centred further right = dead end
+const int   forkMaxTurn     = 30;         // deg: never turn more than this at the fork (else straight)
 
 // Straight parts (past the fork): extra speed on the RIGHT wheel to cancel
 // a drift to the right. Robot drifts right when driving straight -> raise
@@ -365,7 +382,7 @@ const int hwStraightLeftBias = 0;
 
 // TEST: first button press starts the WALL SECTION (with the right turn)
 // instead of line following. false = normal (line following first).
-const bool buttonStartsWall = true;
+const bool buttonStartsWall = false;   // button starts LINE FOLLOWING
 const unsigned long buttonWallStartDelay = 1000;  // ms to take your hand away
 unsigned long hwFirstPause = 150;
 
@@ -472,10 +489,51 @@ const int minAimTurnDeg = 5;       // ignore tiny turns
 // LEFT WALL FOLLOWING (front sensor turned left by the servo)
 // =====================================================
 
-const float leftWallSetPoint = 10.0;       // cm from the LEFT wall
+const float leftWallSetPoint = 10.0;       // cm from the LEFT wall (was 10, same as right side now)
 const float leftWallLostDistance = 35.0;   // farther than this = wall gone / curving away
-const int leftLostInner = 45;              // arc left when wall is lost: left wheel
-const int leftLostOuter = 100;             //                             right wheel
+const int leftLostInner = 40;              // arc left when wall is lost: left wheel (55 swung too wide at the U-turn)
+const int leftLostOuter = 95;              //                             right wheel
+const int leftLostRequired = 4;            // far readings in a row = wall really gone
+const int leftNoEchoLost = 6;              // no-echo readings in a row = wall really gone
+const float leftMaxLeftErr = 8.0;          // cm past setpoint: further = hold straight, don't steer left
+int leftNoEchoCount = 0;
+
+// Left wall PID: gentler than the right-wall one (it over-corrected away
+// from the wall)
+const float leftKp = 2.0;
+const float leftMaxCorrection = 25.0;
+// While arcing around a wall end, only a wall this close ahead counts
+// (so a box across the track doesn't turn it back)
+const float arcFrontStop = 15.0;
+bool leftArcing = false;
+
+// Cap on one arc around a wall end. Around a POINTED corner the sensor
+// gets no echo off the tip, so the arc never "found the wall" and kept
+// turning left until the robot faced back the way it came.
+const unsigned long leftArcMaxTime = 2000;   // ms of arcing (about 100 deg at 40/95), then straighten out
+const unsigned long leftArcStraightTime = 500; // ms straight after a capped arc
+unsigned long leftArcStart = 0;
+unsigned long leftStraightUntil = 0;
+
+// TRIANGLE SKIP (course knowledge): after the 90 deg turn the left wall
+// makes 2 LEFT turns, then the triangle sticks out ahead. When the robot
+// sees a wall ahead after those 2 left turns, it doesn't turn there:
+// it turns a little right, drives straight past the triangle and the
+// U-turn, then goes back to left wall following (which turns left to
+// find the next wall).
+const bool  useTriangleSkip      = true;
+const int   leftTurnsBeforeSkip  = 2;      // left turns before the triangle
+const unsigned long leftTurnGap  = 1500;   // ms: arcs closer than this = same turn
+const unsigned long leftTurnMinArc = 600;  // ms: shorter arcs are wiggles, not turns
+const unsigned long skipMinPhaseTime = 3000; // ms into left wall following before a skip is allowed
+const unsigned long skipFrontIgnore = 800;   // ms at the start of the straight: ignore the front
+                                             // (the triangle face is still right there)
+const int   skipTurnRightDeg     = 35;     // deg right before driving straight
+const unsigned long skipStraightTime = 2500; // ms straight (tune on the course)
+const float skipFrontStop        = 10.0;   // cm: wall this close ends the straight early
+int  leftTurnCount = 0;
+unsigned long lastLeftTurnTime = 0;
+bool triangleSkipped = false;
 
 // Look forward for a wall ahead this often (0 = never)
 const unsigned long frontGlanceInterval = 1000;  // ms (each look costs ~0.5 s of servo moves)
@@ -1732,6 +1790,9 @@ void leftWallFollowStep() {
 
     lastFrontGlance = millis();
 
+    // Stop first: while the servo is attached the LEFT motor doesn't work,
+    // so driving during the glance made the robot swerve into the wall
+    stopRobot();
     setServo(servoCenter);
     float front = readFrontDistance();
 
@@ -1747,6 +1808,14 @@ void leftWallFollowStep() {
 
   // ----- Read the left wall -----
   float leftDistance = readServoSensorFiltered();
+
+  // Too close to the left wall: turn right hard
+  if (leftDistance < tooCloseRight) {
+    setMotors(maxMotorSpeed, 30);
+    lastPIDTime = millis();
+    Serial.print(F("TOO CLOSE left=")); Serial.println(leftDistance);
+    return;
+  }
 
   // Ignore sudden one-off jumps
   if (fabs(leftDistance - lastGoodLeft) > maxJump) {
@@ -1766,24 +1835,35 @@ void leftWallFollowStep() {
     lastGoodLeft = leftDistance;
   }
 
-  // ----- Left wall gone or curving away: arc LEFT to follow it -----
-  if (leftDistance > leftWallLostDistance) {
-    wallLostCount++;
-  }
-  else {
-    wallLostCount = 0;
-  }
+  // FIX: when the robot angles TOWARD the wall, the sound bounces away
+  // and the sensor reads "no echo" (100). The old code took that as
+  // "wall gone" and arced LEFT, straight into the wall. Now:
+  //   - no echo = unknown: drive straight (only many in a row = wall gone)
+  //   - a far but real reading = maybe gone: drive straight, confirm first
+  //   - only a confirmed loss arcs left, and gently
+  bool noEcho = (leftDistance >= maxDistance);
 
-  if (wallLostCount >= wallLostRequired) {
-    // Wall curves away to the left: arc left until it is close again
-    setMotors(leftLostInner, leftLostOuter);
+  if (noEcho) leftNoEchoCount++;
+  else        leftNoEchoCount = 0;
+
+  if (!noEcho && leftDistance > leftWallLostDistance) wallLostCount++;
+  else if (!noEcho)                                   wallLostCount = 0;
+
+  bool lost = (wallLostCount >= leftLostRequired) || (leftNoEchoCount >= leftNoEchoLost);
+
+  if (lost) {
+    setMotors(leftLostInner, leftLostOuter);   // gentle arc left
     Serial.print(F("LEFT WALL lost, arcing left | left="));
     Serial.println(leftDistance);
     return;
   }
 
-  if (leftDistance > leftWallLostDistance) {
-    setMotors(baseSpeed - 15, baseSpeed + 15);   // drift gently left
+  // Unsure (no echo, far, or a bit far): hold heading, never steer left.
+  // Angled readings overestimate the distance, so steering left on them
+  // turns the robot into the wall.
+  if (noEcho || leftDistance > leftWallSetPoint + leftMaxLeftErr) {
+    setMotors(baseSpeed, baseSpeed);
+    Serial.print(F("LEFT hold straight | left=")); Serial.println(leftDistance);
     return;
   }
 
@@ -2144,6 +2224,132 @@ bool onWhiteLine() {
          digitalRead(rightIRPin)  == WHITE;
 }
 
+void forkTurn(int deg);   // defined below
+
+// An arc just ended: count it as a left turn only if it was a real turn
+// (long enough) and not the same turn as the last one (gap).
+void endLeftArc() {
+  leftArcing = false;
+  unsigned long dur = millis() - leftArcStart;
+  if (dur >= leftTurnMinArc && leftArcStart - lastLeftTurnTime > leftTurnGap) {
+    leftTurnCount++;
+    Serial.print(F("LEFT TURN #")); Serial.println(leftTurnCount);
+    logWrite(55, leftTurnCount, dur / 100);   // 55 = turn counted, front col = arc length (0.1 s)
+  }
+  if (dur >= leftTurnMinArc) lastLeftTurnTime = millis();
+}
+
+// Drive past the triangle and the U-turn (hardcoded), then resume.
+void triangleSkip() {
+  triangleSkipped = true;
+  Serial.println(F("TRIANGLE: skipping (turn right, straight)"));
+  logWrite(60, leftTurnCount, 0);          // 60 = triangle skip started
+  digitalWrite(logLed, HIGH);
+  stopRobot();
+  delay(hwPauseTime);
+  forkTurn(-skipTurnRightDeg);             // negative = right
+  unsigned long t0 = millis();
+  setMotors(hwStraightSpeed, hwStraightSpeed + hwStraightLeftBias);
+  while (millis() - t0 < skipStraightTime) {
+    if (buttonPressed()) { running = false; stopRobot(); return; }
+    if (millis() - t0 > skipFrontIgnore && readFrontDistance() < skipFrontStop) break;
+    delay(30);
+  }
+  stopRobot();
+  delay(hwPauseTime);
+  digitalWrite(logLed, LOW);
+  logWrite(61, 0, 0);                      // 61 = skip done
+  // Back to left wall following: no wall on the left yet, so it will
+  // arc left until it finds one
+  wallLostCount = 0;
+  leftNoEchoCount = 0;
+  leftArcing = false;
+  leftStraightUntil = 0;
+  resetPID();
+}
+
+// LEFT WALL FOLLOWING with the side sensor mounted on the left.
+// Front sensor (servo centred) handles walls ahead.
+void leftWallFollowFixed() {
+
+  float front = readFrontDistance();
+  delay(10);
+  float leftDistance = readRightFiltered();   // side sensor is on the LEFT now
+  delay(10);
+
+  Serial.print(F("LWALL | front=")); Serial.print(front);
+  Serial.print(F(" left="));         Serial.println(leftDistance);
+
+  // Wall ahead: pivot RIGHT (capped). While arcing round a wall end,
+  // only a very close wall counts.
+  if (front < (leftArcing ? arcFrontStop : frontCornerDistance)) {
+    if (useTriangleSkip && !triangleSkipped && leftTurnCount >= leftTurnsBeforeSkip &&
+        millis() - hwPhaseStart > skipMinPhaseTime) {
+      triangleSkip();
+      return;
+    }
+    handleLeftInsideCorner();
+    return;
+  }
+
+  // Too close: turn right hard
+  if (leftDistance < tooCloseRight) {
+    setMotors(maxMotorSpeed, 30);
+    lastPIDTime = millis();
+    return;
+  }
+
+  // No echo / far readings: see leftWallFollowStep for why we hold straight
+  bool noEcho = (leftDistance >= maxDistance);
+  if (noEcho) leftNoEchoCount++;
+  else        leftNoEchoCount = 0;
+  if (!noEcho && leftDistance > leftWallLostDistance) wallLostCount++;
+  else if (!noEcho)                                   wallLostCount = 0;
+
+  // Just finished a capped arc: drive straight a moment before arcing again
+  if (millis() < leftStraightUntil) {
+    setMotors(baseSpeed, baseSpeed);
+    return;
+  }
+
+  if (wallLostCount >= leftLostRequired || leftNoEchoCount >= leftNoEchoLost) {
+    if (!leftArcing) {
+      leftArcing = true;
+      leftArcStart = millis();
+    }
+    if (millis() - leftArcStart > leftArcMaxTime) {
+      // Turned enough: straighten out instead of spinning all the way round
+      endLeftArc();
+      wallLostCount = 0;
+      leftNoEchoCount = 0;
+      leftStraightUntil = millis() + leftArcStraightTime;
+      setMotors(baseSpeed, baseSpeed);
+      Serial.println(F("LEFT ARC capped: going straight"));
+      return;
+    }
+    setMotors(leftLostInner, leftLostOuter);   // wall really gone: arc left
+    return;
+  }
+  if (leftArcing) endLeftArc();
+  if (noEcho || leftDistance > leftWallSetPoint + leftMaxLeftErr) {
+    setMotors(baseSpeed, baseSpeed);           // unsure: hold heading
+    return;
+  }
+
+  // PID (mirror of the right-wall version)
+  unsigned long now = millis();
+  float dt = (now - lastPIDTime) / 1000.0;
+  if (dt <= 0) return;
+  lastPIDTime = now;
+  float error = leftDistance - leftWallSetPoint;   // + = too far from LEFT wall -> steer left
+  float derivative = (error - previousError) / dt;
+  previousError = error;
+  float correction = constrain(leftKp * error + Kd * derivative, -leftMaxCorrection, leftMaxCorrection);
+  int leftSpeed  = constrain(baseSpeed - int(correction), minMotorSpeed, maxMotorSpeed);
+  int rightSpeed = constrain(baseSpeed + int(correction), minMotorSpeed, maxMotorSpeed);
+  setMotors(leftSpeed, rightSpeed);
+}
+
 // Turn in place by deg (left +) with the same timing as the 90 deg turn
 void forkTurn(int deg) {
   if (abs(deg) < 5) return;
@@ -2205,18 +2411,45 @@ int forkLook() {
     return 0;
   }
 
-  // Openings well to the RIGHT are the dead end: skip them. Of the rest,
-  // take the one closest to straight ahead (the middle path).
-  int best = -1, bestCenter = 0;
+  // Openings are listed right -> left. The robot may be tilted, so the
+  // ANGLES can't be trusted, but the ORDER can: the rightmost opening is
+  // the dead end, the next one to its left is the middle path.
+  // Rightmost opening = dead end ONLY if it is clearly to the right
+  // (centre further right than forkDeadEndAngle). If the robot is already
+  // past it, the dead end isn't in the sweep, and the rightmost opening
+  // IS the middle path.
+  // Skip the rightmost opening if it is clearly on the right (dead end).
+  // Of the rest, take the one closest to straight ahead. The robot is
+  // usually already facing the middle path; if the middle path doesn't
+  // read as "open" (something in it within forkOpenDist), the nearest
+  // remaining opening is the LEFT path, so anything more than
+  // forkMaxTurn away means: don't turn, go straight.
+  int skip = -1;
+  int rightCenter = (oFrom[0] + oTo[0]) / 2;
+  if (rightCenter < forkDeadEndAngle) skip = 0;
+  Serial.print(F("FORK: rightmost opening at ")); Serial.print(rightCenter);
+  Serial.println(skip == 0 ? F(" = dead end, skipping it") : F(""));
+  int best = -1;
   for (int k = 0; k < oCount; k++) {
+    if (k == skip) continue;
     int c = (oFrom[k] + oTo[k]) / 2;
-    if (c < forkRightLimit) continue;
-    if (best < 0 || abs(c) < abs(bestCenter)) { best = k; bestCenter = c; }
+    if (best < 0 || abs(c) < abs((oFrom[best] + oTo[best]) / 2)) best = k;
   }
-  if (best < 0) {
-    Serial.println(F("FORK: only right-side openings, going straight"));
+  if (best < 0 || abs((oFrom[best] + oTo[best]) / 2) > forkMaxTurn) {
+    Serial.println(F("FORK: no opening near straight ahead, going straight"));
+    logWrite(51, 90, 0);
     return 0;
   }
+  if (forkPickByAngle) {             // old rule: closest to straight, skip far right
+    best = -1;
+    for (int k = 0; k < oCount; k++) {
+      int c = (oFrom[k] + oTo[k]) / 2;
+      if (c < forkRightLimit) continue;
+      if (best < 0 || abs((oFrom[k] + oTo[k]) / 2) < abs((oFrom[best] + oTo[best]) / 2)) best = k;
+    }
+    if (best < 0) { Serial.println(F("FORK: only right-side openings, going straight")); return 0; }
+  }
+  int bestCenter = (oFrom[best] + oTo[best]) / 2;
   Serial.print(F("FORK: taking opening at ")); Serial.print(bestCenter);
   Serial.println(F(" deg"));
   logWrite(51, bestCenter + 90, 0);           // 51 = chosen angle +90
@@ -2250,6 +2483,23 @@ void hardWallStep() {
         resetPID();
         hwForkCount = 0;
         hwWallSeenCount = 0;
+        if (useLeftWallSection) {
+          // Servo sensor: point it at the left wall. Fixed left sensor:
+          // keep the servo forward to watch for walls ahead.
+          if (sideSensorOnLeft) setServo(servoCenter);
+          else                  setServo(servoLeftAngle);
+          wallLostCount = 0;
+          lastGoodLeft = leftWallSetPoint;
+          leftJumpCount = 0;
+          lastFrontGlance = millis();
+          leftNoEchoCount = 0;
+          leftTurnCount = 0;
+          lastLeftTurnTime = 0;
+          triangleSkipped = false;
+          hwPhase = 6;
+          hwNextPhase("7 follow LEFT wall to white line");
+          break;
+        }
         hwNextPhase("2 follow right wall to fork");
       }
       break;
@@ -2354,6 +2604,24 @@ void hardWallStep() {
       wallFollowWithCorners();
       break;
 
+    // 7: left wall following until the white line
+    case 7:
+      if (onWhiteLine()) {
+        Serial.println(F("WHITE LINE: wall section done"));
+        setServo(servoCenter);
+        hardWallDone();
+        break;
+      }
+      if (t > hwFinalMaxTime) {
+        Serial.println(F("WALL SECTION: time limit, stopping"));
+        setServo(servoCenter);
+        hardWallDone();
+        break;
+      }
+      if (sideSensorOnLeft) leftWallFollowFixed();
+      else                  leftWallFollowStep();
+      break;
+
     default:
       hardWallDone();
       break;
@@ -2393,12 +2661,17 @@ void startLeftWallMode() {
   clearModes();
   followLeftWall = true;
   stopRobot();
-  setServo(servoLeftAngle);
+  if (sideSensorOnLeft) setServo(servoCenter);
+  else                  setServo(servoLeftAngle);
   wallLostCount = 0;
   resetPID();
   lastGoodLeft = leftWallSetPoint;
   leftJumpCount = 0;
-  lastFrontGlance = millis() - frontGlanceInterval;   // look ahead right away
+  lastFrontGlance = millis() - frontGlanceInterval;
+  leftNoEchoCount = 0;
+  leftTurnCount = 0;
+  lastLeftTurnTime = 0;
+  triangleSkipped = false;
   lastModeSwitch = millis();
   finishLineCount = 0;
   Serial.println(F("MODE: LEFT WALL FOLLOWING"));
@@ -2902,7 +3175,8 @@ void loop() {
     objectDetectionStepServo();
   }
   else if (running && followLeftWall) {
-    leftWallFollowStep();
+    if (sideSensorOnLeft) leftWallFollowFixed();
+    else                  leftWallFollowStep();
   }
   else if (running && followHardWall) {
     hardWallStep();
