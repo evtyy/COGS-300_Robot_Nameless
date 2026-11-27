@@ -42,3 +42,8 @@
 
 # Mac
 .DS_Store
+# Videos (host on YouTube/Drive or drag into the README on github.com instead)
+*.mov
+*.MOV
+*.mp4
+*.MP4
