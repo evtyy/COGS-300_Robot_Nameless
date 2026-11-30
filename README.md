@@ -6,17 +6,14 @@ An autonomous Arduino robot built for COGS 300 (Designing and Understanding Cogn
 
 ## The Robot
 
-<!-- Robot photo: save it as media/robot.jpg (or change the path below) -->
+<!-- Robot photo -->
 <img src="media/car.jpg" alt="Our robot" width="500"/>
 
 ### Line following
 
-<!-- Line following clip: on github.com, edit this README and drag the .mp4
-     into this spot. GitHub uploads it and inserts a link that plays inline.
-     Replace the line below with that link.
-     (Or convert the clip to a GIF, save it as media/line-following.gif and use:
-     <img src="media/line-following.gif" alt="Line following" width="500"/>) -->
-_Line following clip goes here_
+<!-- Line following clip -->
+https://github.com/user-attachments/assets/652e6ad9-82a1-401b-bcad-f320a77d3c52
+
 
 ## Highlights
 
@@ -58,7 +55,7 @@ Reacting only to the current reading fails at 90° corners: the side sensors fla
 
 A servo sweeps the front ultrasonic across the scene. Neighbouring readings at similar distances are grouped into objects, each object's width is estimated from distance × angle span, and the robot turns to the widest and approaches in short chunks with small re-aim sweeps. The wide ultrasonic beam blurs nearby objects together, so the robot drives in before scanning and scores only the readings near each object's closest point.
 
-`tournament/objectDetection` (Kayla)
+`tournament/objectDetection` 
 
 ## Robot Tournament
 
